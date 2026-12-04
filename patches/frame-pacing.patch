@@ -13,7 +13,7 @@
  } pi_display_rate;
  
  static int pi_display_rate_sample(pi_display_rate *s,uint32_t id,uint32_t width,uint32_t height,
-@@ -21,6 +21,8 @@
+@@ -21,6 +21,8 @@ static int pi_display_rate_sample(pi_display_rate *s,uint32_t id,uint32_t width,
      if(elapsed>=frequency){
          /* Hysteresis prevents flapping at a transient late frame. */
          double fps=(double)s->count*frequency/elapsed;
@@ -22,6 +22,46 @@
          if(fps>=48.0)s->fast=1;
          else if(fps<=40.0)s->fast=0;
          s->first=tick;s->count=0;
+@@ -28,3 +30,39 @@ static int pi_display_rate_sample(pi_display_rate *s,uint32_t id,uint32_t width,
+     return s->fast && width>1280 && height>720;
+ }
+ 
++/* The dock uses the same playout policy for 30 and 60 fps. Estimate jitter
++ * from decoder readiness, so waiting to present never inflates the estimate. */
++#define PI_PLAYOUT_SAMPLES 64
++typedef struct {
++    double delays[PI_PLAYOUT_SAMPLES];
++    unsigned count, next;
++} pi_playout_timing;
++
++static double pi_playout_wait(pi_playout_timing *timing, double present,
++                              double ready, double now, double refresh)
++{
++    const double delay = ready - present;
++    if (!(delay > 0.0 && delay < 0.150) || !(refresh > 0.0))
++        return 0.0;  /* missing timestamp, old picture or transport pause */
++
++    timing->delays[timing->next] = delay;
++    timing->next = (timing->next + 1) % PI_PLAYOUT_SAMPLES;
++    if (timing->count < PI_PLAYOUT_SAMPLES) timing->count++;
++
++    double sorted[PI_PLAYOUT_SAMPLES];
++    for (unsigned i = 0; i < timing->count; i++) {
++        const double sample = timing->delays[i];
++        unsigned j = i;
++        while (j > 0 && sorted[j - 1] > sample) {
++            sorted[j] = sorted[j - 1];
++            j--;
++        }
++        sorted[j] = sample;
++    }
++
++    const unsigned p95 = (timing->count * 95 - 1) / 100;
++    const double wait = present + sorted[p95] + refresh / 2 - now;
++    if (wait <= 0.0) return 0.0;
++    return wait < refresh ? wait : refresh;
++}
++
 --- a/tools/raw-recv/pi-kms-scanout.h
 +++ b/tools/raw-recv/pi-kms-scanout.h
 @@ -1,4 +1,4 @@
@@ -30,7 +70,7 @@
  /* Optional direct DMA-BUF scanout. Only the SDL/main thread touches DRM. */
  #include <SDL_syswm.h>
  #include <xf86drm.h>
-@@ -11,8 +11,19 @@
+@@ -11,9 +11,20 @@ typedef struct { uint32_t fb, seq; AVFrame *frame; } pi_scan_frame;
  static struct {
      int fd, initialized, disabled, active, reported,current;
      uint32_t plane,crtc,crtc_index,screen_w,screen_h;
@@ -39,7 +79,7 @@
 +    int64_t last_pts;
      pi_scan_frame frames[8];
  } pi_scan={.fd=-1,.current=-1};
-+
+ 
 +static int pi_scan_pacing_active(void)
 +{
 +    return pi_scan_pacing_enabled() && SDL_AtomicGet(&pi_pace60) &&
@@ -47,10 +87,11 @@
 +         (pi_scan.refresh>=119 && pi_scan.refresh<=121));
 +}
 +
- 
++
  static uint64_t pi_plane_property(uint32_t plane,const char *name,uint32_t *id)
  {
-@@ -35,6 +46,7 @@
+     uint64_t value=UINT64_MAX;
+@@ -35,6 +46,7 @@ static void pi_scan_release(pi_scan_frame *f)
  
  static void pi_scan_hide(void)
  {
@@ -58,7 +99,7 @@
      if(pi_scan.active){
          if(drmModeSetPlane(pi_scan.fd,pi_scan.plane,pi_scan.crtc,0,0,0,0,0,0,0,0,0,0)!=0){
              fprintf(stderr,"scanout: disable plane failed: %s\n",strerror(errno));
-@@ -62,6 +74,7 @@
+@@ -62,6 +74,7 @@ static int pi_scan_init(SDL_Window *win,uint32_t format)
          if(c && c->mode_valid && c->buffer_id){
              pi_scan.crtc=c->crtc_id;pi_scan.crtc_index=(uint32_t)i;
              pi_scan.screen_w=c->width;pi_scan.screen_h=c->height;
@@ -66,7 +107,7 @@
          }
          if(c)drmModeFreeCrtc(c);
      }
-@@ -102,6 +115,27 @@
+@@ -102,6 +115,27 @@ static int pi_scan_draw(SDL_Window *win,const AVFrame *frame,const SDL_Rect *cro
          (pi_scan.crtc_index<<DRM_VBLANK_HIGH_CRTC_SHIFT));
      if(drmWaitVBlank(pi_scan.fd,&v)<0)return 0;
      uint32_t seq=v.reply.sequence;
@@ -96,21 +137,73 @@
          if(i!=pi_scan.current && pi_scan.frames[i].frame && (int32_t)(seq-pi_scan.frames[i].seq)>=3)
 --- a/tools/raw-recv/raw-view.c
 +++ b/tools/raw-recv/raw-view.c
-@@ -1520,8 +1520,13 @@
+@@ -1692,10 +1692,15 @@ static int h264_open(h264_t *d, int low_latency, int threads, int hw)
   * V4L2 is asynchronous: EAGAIN means poll again, not wait for another packet. */
  #include "pi-display-rate.h"
  static SDL_atomic_t pi_fast_display;
 +static SDL_atomic_t pi_pace60;
  static int pi_scan_enabled(void) {
      const char *value=getenv("SFT_KMS_SCANOUT");
-+    return value && strcmp(value,"0");
-+}
-+static int pi_scan_pacing_enabled(void) {
-+    const char *value=getenv("SFT_SCANOUT_PACING");
      return value && strcmp(value,"0");
  }
++static int pi_scan_pacing_enabled(void) {
++    const char *value=getenv("SFT_SCANOUT_PACING");
++    return value && strcmp(value,"0");
++}
  static int pi_native_display(int width,int height) {
-@@ -2550,6 +2555,7 @@
+     return pi_scan_enabled() && width>1280 && height>720;
+ }
+@@ -1750,6 +1755,15 @@ static void h264_close(h264_t *d)
+ }
+ #endif
+ 
++static int pi_dock_pacing(void)
++{
++#ifdef SFT_H264
++    return g_app && g_conn == CONN_USB && pi_scan_enabled();
++#else
++    return 0;
++#endif
++}
++
+ /* --app: window events while there is nothing to draw (and between frames) */
+ /* v0.7.11: U picked an upscaler that draws with the other graphics API
+  * (Windows: FSR 1 and NIS with OpenGL, RTX VSR with Direct3D 11). The live
+@@ -2994,6 +3008,8 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
+  * of throwing a burst away. Statistics are per second, not since the start. */
+ #define FQ 6
+ static AVFrame *g_fq[FQ];
++static Uint64 pi_frame_ready[FQ];
++static SDL_atomic_t pi_playout_session;
+ static int g_fh = 0, g_fn = 0;
+ static SDL_mutex *g_fm = NULL;
+ static SDL_cond *g_f_put = NULL;
+@@ -3035,6 +3051,7 @@ typedef struct { h264_t *dec; FILE *rec; FILE *es; } dec_args_t;
+ 
+ static void decoder_queue(h264_t *dec)
+ {
++    const Uint64 ready = SDL_GetPerformanceCounter();
+     s_decoded++;
+     SDL_LockMutex(g_fm);
+     if (g_fn == FQ) {
+@@ -3042,7 +3059,9 @@ static void decoder_queue(h264_t *dec)
+         g_fh = (g_fh + 1) % FQ;
+         g_fn--;
+     }
+-    av_frame_move_ref(g_fq[(g_fh + g_fn) % FQ], dec->frm);
++    const int slot = (g_fh + g_fn) % FQ;
++    pi_frame_ready[slot] = ready;
++    av_frame_move_ref(g_fq[slot], dec->frm);
+     g_fn++;
+     SDL_CondSignal(g_f_put);
+     SDL_UnlockMutex(g_fm);
+@@ -3067,11 +3086,13 @@ static int is_v4l2_decoder(const h264_t *dec)
+ static int decoder_main(void *arg)
+ {
+     dec_args_t *a = arg;
++    SDL_AtomicAdd(&pi_playout_session, 1);
+     SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);   /* perf: decode is on the critical path of every frame */
+     uint8_t *payload = NULL; size_t cap = 0;
      uint32_t last_kind = 0; int have_kind = 0;
      pi_display_rate display_rate={0};
      SDL_AtomicSet(&pi_fast_display,0);
@@ -118,7 +211,16 @@
      int v4l2_errors = 0;
      const Uint64 freq = SDL_GetPerformanceFrequency();
      while (!g_quit && !g_dec_stop) {
-@@ -2575,6 +2581,7 @@
+@@ -3093,10 +3114,15 @@ static int decoder_main(void *arg)
+         if (a->rec) { fwrite(&hdr, 1, sizeof(hdr), a->rec); fwrite(payload, 1, hdr.length, a->rec); }
+         if (!(hdr.flags & SFT_FLAG_H264)) { s_undecoded++; continue; }   /* the old raw formats: file replay only */
+         if (have_kind && hdr.kind > last_kind + 1) s_lost += hdr.kind - last_kind - 1;
+-        if (have_kind && hdr.kind < last_kind) { s_sessions++; fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions); }
++        if (have_kind && hdr.kind < last_kind) {
++            SDL_AtomicAdd(&pi_playout_session, 1);
++            s_sessions++;
++            fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions);
++        }
          last_kind = hdr.kind; have_kind = 1;
          if(pi_scan_enabled()){
              int fast=pi_display_rate_sample(&display_rate,hdr.kind,hdr.width,hdr.height,t_hdr,freq);
@@ -126,13 +228,95 @@
              if(fast!=SDL_AtomicGet(&pi_fast_display)){
                  SDL_AtomicSet(&pi_fast_display,fast);
                  fprintf(stderr,"video: high-rate 1080p path %s (%ux%u)\n",fast?"enabled":"disabled",hdr.width,hdr.height);
-@@ -2804,7 +2811,8 @@
+@@ -3287,6 +3313,12 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
+     int w_qmax_seen = 0;
+     long w_a_bytes0 = 0;
+     char title[512];
++    pi_playout_timing playout = {0};
++    int playout_session = SDL_AtomicGet(&pi_playout_session);
++    SDL_DisplayMode display_mode = {0};
++    SDL_GetCurrentDisplayMode(SDL_GetWindowDisplayIndex(win), &display_mode);
++    if (pi_dock_pacing())
++        fprintf(stderr, "video: automatic dock pacing (decoder-ready timing, one-refresh limit)\n");
+ 
+     while (!g_quit) {
+         beat();
+@@ -3347,14 +3379,19 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
              }
              goto stats;
          }
--        const int display_limit=pi_native_display(g_fq[g_fh]->width,g_fq[g_fh]->height)?1:2;
-+        const int display_limit=pi_native_display(g_fq[g_fh]->width,g_fq[g_fh]->height)&&
-+            SDL_AtomicGet(&pi_fast_display)?1:2;
-         while (g_fn > display_limit) {          /* Only high-rate 1080p selects the latest completed frame. */
+-        const int display_limit = g_pacing ? FQ - 2 :
+-            (pi_native_display(g_fq[g_fh]->width, g_fq[g_fh]->height) ? 1 : 2);
++        const int vblank_pacing = pi_scan_pacing_active();
++        const int automatic_pacing = pi_dock_pacing() && !vblank_pacing;
++        const int smooth = !automatic_pacing && g_pacing && !vblank_pacing;
++        const int fast = pi_native_display(g_fq[g_fh]->width, g_fq[g_fh]->height) &&
++            SDL_AtomicGet(&pi_fast_display);
++        const int display_limit = automatic_pacing ? 2 : (smooth ? FQ - 2 : (fast ? 1 : 2));
+         while (g_fn > display_limit) {
              av_frame_unref(g_fq[g_fh]);
              g_fh = (g_fh + 1) % FQ;
+             g_fn--;
+             skipped++; w_skipped++;
+         }
++        const Uint64 ready = pi_frame_ready[g_fh];
+         av_frame_move_ref(show, g_fq[g_fh]);
+         g_fh = (g_fh + 1) % FQ;
+         g_fn--;
+@@ -3367,7 +3404,36 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
+          * shown at its present time on the console (arrival - the console's
+          * age of it) plus a delay most frames make (the 95th percentile of
+          * the last ~2 s) - the game's own rhythm, a little later. */
+-        if (g_pacing && g_age_ms[show->pts & 255] >= 0) {
++        if (automatic_pacing) {
++            const int session = SDL_AtomicGet(&pi_playout_session);
++            const int k = (int)(show->pts & 255);
++            const Uint64 now = SDL_GetPerformanceCounter();
++            if (session != playout_session || (t_prev_show && now - t_prev_show > freq / 4)) {
++                playout = (pi_playout_timing){0};
++                playout_session = session;
++            }
++            if (g_age_ms[k] >= 0 && g_t_rx[k]) {
++                int hz = pi_scan.refresh ? (int)pi_scan.refresh : display_mode.refresh_rate;
++                if (hz <= 0) hz = 60;
++                const double refresh = 1.0 / hz;
++                const double present = (double)g_t_rx[k] / freq - g_age_ms[k] / 1000.0;
++                const double wait = pi_playout_wait(&playout, present, (double)ready / freq,
++                                                    (double)now / freq, refresh);
++                if (wait >= 0.001) {
++                    const Uint32 wait_ms = (Uint32)(wait * 1000.0);
++                    if (hz >= 59 && hz <= 61 && SDL_AtomicGet(&pi_pace60)) {
++                        /* At 60-on-60 a spare decoded frame already absorbs
++                         * jitter. Submit for the next refresh as soon as the
++                         * spare arrives, even if the estimate allowed a wait. */
++                        SDL_LockMutex(g_fm);
++                        if (!g_fn) SDL_CondWaitTimeout(g_f_put, g_fm, wait_ms);
++                        SDL_UnlockMutex(g_fm);
++                    } else {
++                        SDL_Delay(wait_ms);
++                    }
++                }
++            }
++        } else if (smooth && g_age_ms[show->pts & 255] >= 0) {
+             static double lat[128];
+             static int lat_n = 0, lat_i = 0;
+             const int k = (int)(show->pts & 255);
+--- a/tools/raw-recv/ui.h
++++ b/tools/raw-recv/ui.h
+@@ -711,10 +711,12 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
+             ui_label(ren, cxi, y, h, "Vsync", g_vsync ? "Smooth, no tearing (adds input lag)" : "Off: snappier UI + lower latency (may tear)", ui_focused(H_VSYNC, 0), cwi);
+             ui_toggle(ren, xri, y + tog_y, g_vsync, H_VSYNC, 1);
+             y += h + gap_y;
+-            ui_row(H_PACING, 0, y, h);
+-            ui_label(ren, cxi, y, h, "Smooth pacing", g_pacing ? "Frames at the game's rhythm (a little later)" : "Off: each frame as soon as it arrives", ui_focused(H_PACING, 0), cwi);
+-            ui_toggle(ren, xri, y + tog_y, g_pacing, H_PACING, 1);
+-            y += h + gap_y;
++            if (!pi_dock_pacing()) {
++                ui_row(H_PACING, 0, y, h);
++                ui_label(ren, cxi, y, h, "Smooth pacing", g_pacing ? "Frames at the game's rhythm (a little later)" : "Off: each frame as soon as it arrives", ui_focused(H_PACING, 0), cwi);
++                ui_toggle(ren, xri, y + tog_y, g_pacing, H_PACING, 1);
++                y += h + gap_y;
++            }
+             ui_row(H_ASPECT, 0, y, h);
+             ui_label(ren, cxi, y, h, "Lock aspect ratio",
+                      g_lock_aspect

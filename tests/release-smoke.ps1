@@ -3,9 +3,11 @@
 # Python, the archive, manifest and checksums are real. No network mutations.
 param([ValidateSet('draft','candidate','promote','mismatch')][string]$Case='draft')
 $ErrorActionPreference='Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$spec = Get-Content -LiteralPath (Join-Path $root 'release-spec.json') -Raw | ConvertFrom-Json
 $global:ReleaseSmoke=@{
     Case=$Case; Created=$false; Exposed=$false; Promoted=$false; Tagged=$false
-    Root=(Split-Path -Parent $PSScriptRoot)
+    Root=$root; Tag=[string]$spec.version
 }
 function git {
     $global:LASTEXITCODE=0
@@ -49,7 +51,7 @@ function gh {
         'view' {
             $promoting=$global:ReleaseSmoke.Case -in @('promote','mismatch')
             @{
-                tagName='v0.7.23'
+                tagName=$global:ReleaseSmoke.Tag
                 isDraft=(-not $promoting -and -not $global:ReleaseSmoke.Exposed)
                 isPrerelease=(-not $global:ReleaseSmoke.Promoted)
                 assets=@(@{name='SHA256SUMS'},@{name='pi-switch-dock-tools.tar.gz'})

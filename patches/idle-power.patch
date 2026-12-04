@@ -1,6 +1,6 @@
 --- a/tools/raw-recv/raw-view.c
 +++ b/tools/raw-recv/raw-view.c
-@@ -132,6 +132,61 @@
+@@ -139,6 +139,61 @@ typedef struct {
  
  static volatile sig_atomic_t g_quit = 0;
  static int g_app = 0;               /* --app: survive the console leaving the bus */
@@ -60,9 +60,9 @@
 +}
 +
  static int g_lost = 0;              /* --app: the console left; wait for it again */
- static int g_paced = 0;             /* --paced: a recording fed through the live pipeline at 60 fps, looped (tests) */
- static double g_run_secs = 0;       /* --seconds: stop the live pipeline after this long (tests) */
-@@ -504,7 +559,7 @@
+ static int g_dock = 0;              /* --dock / viewer.ini dock=1: hidden until the Switch is plugged in,
+                                      * then fullscreen in front of everything; hidden again when it leaves */
+@@ -582,7 +637,7 @@ static int g_a_paused = 1, g_mute = 0;
  static SDL_atomic_t g_volume = { 100 };   /* playback only; UI writes, reader thread reads */
  static volatile long g_a_bytes = 0, g_a_resyncs = 0, g_a_underruns = 0;
  
@@ -71,7 +71,7 @@
  {
      if (!g_adev || g_mute || rate != 48000 || ch != 2 || n % 4 != 0) return;
      const int volume = SDL_AtomicGet(&g_volume);
-@@ -539,6 +594,43 @@
+@@ -636,6 +691,60 @@ static void audio_packet(const uint8_t *d, uint32_t n, uint32_t rate, uint32_t c
          g_a_paused = 0;
      }
  }
@@ -90,7 +90,24 @@
 +        SDL_AudioSpec want = {0}, have = {0};
 +        want.freq = 48000; want.format = AUDIO_S16LSB; want.channels = 2; want.samples = 512;
 +        g_adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-+        fprintf(stderr, "audio: %s\n", g_adev ? "48 kHz stereo" : SDL_GetError());
++        const char *first = SDL_GetCurrentAudioDriver();
++        fprintf(stderr, "audio: %s (%s)\n", g_adev ? "48 kHz stereo" : SDL_GetError(), first ? first : "no driver");
++        /* v0.7.24 (#88): SDL takes the first driver that starts - ALSA on a
++         * Linux Mint whose PulseAudio did not answer - and its device may not
++         * open; try the others before going without sound. SDL_AUDIODRIVER,
++         * when set, is the user's choice and stays. */
++        if (!g_adev && !SDL_getenv("SDL_AUDIODRIVER")) {
++            char tried[32] = "";
++            snprintf(tried, sizeof(tried), "%s", first ? first : "");
++            for (int i = 0; i < SDL_GetNumAudioDrivers() && !g_adev; i++) {
++                const char *d = SDL_GetAudioDriver(i);
++                if (!d || !strcmp(d, tried) || !strcmp(d, "disk") || !strcmp(d, "dummy")) continue;
++                SDL_AudioQuit();
++                if (SDL_AudioInit(d) != 0) continue;
++                g_adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
++                fprintf(stderr, "audio: %s: %s\n", d, g_adev ? "48 kHz stereo" : SDL_GetError());
++            }
++        }
 +    } else {
 +        fprintf(stderr, "audio: %s\n", SDL_GetError());
 +    }
@@ -115,15 +132,15 @@
  static void on_sigint(int s) { (void)s; g_quit = 1; }
  #include "record.h"            /* v0.5: R records the stream to MP4 */
  static const char *net_peer_for_menu(void);
-@@ -1358,8 +1450,23 @@
-             if (hdr.length > sizeof(abuf)) { static uint8_t sink[4096]; for (uint32_t k = 0; k < hdr.length; k += sizeof(sink)) read_exact(sink, (hdr.length - k) < sizeof(sink) ? (hdr.length - k) : sizeof(sink), 5000); continue; }
+@@ -1470,10 +1579,25 @@ static int reader_main(void *arg)
              if (read_exact(abuf, hdr.length, 5000) != (int)hdr.length) continue;
+             if (hdr.flags & SFT_FLAG_REPORT) { report_packet(abuf, hdr.length, hdr.height == 1); continue; }   /* v0.7.24 */
              if (hdr.flags & SFT_FLAG_STATUS) { status_packet(abuf, hdr.length); continue; }
 +            if (hdr.width == 48000 && hdr.height == 2 && hdr.length % 4 == 0) pi_idle_media();
              audio_packet(abuf, hdr.length, hdr.width, hdr.height);
              rec_audio(abuf, hdr.length, hdr.width, hdr.height, t);
-+            continue;
-+        }
+             continue;
+         }
 +        if (SDL_AtomicGet(&pi_economy_active)) {
 +            /* Keep receiving on an attached USB cable with no decoder running.
 +             * Never fill the decode queue with old frames while asleep. The
@@ -136,10 +153,12 @@
 +                left -= part;
 +            }
 +            if (!left && pi_idle_video_fresh(&hdr)) pi_idle_media();
-             continue;
-         }
++            continue;
++        }
          if (g_paced) SDL_Delay(16);         /* a recording at roughly the console's pace */
-@@ -1377,6 +1484,7 @@
+         SDL_LockMutex(g_qm);
+         while (g_qn == QN && !g_quit && !g_rd_stop) SDL_CondWaitTimeout(g_q_put, g_qm, 100);
+@@ -1489,6 +1613,7 @@ static int reader_main(void *arg)
              p->data = d; p->cap = hdr.length;
          }
          if (read_exact(p->data, hdr.length, 5000) != (int)hdr.length) continue;
@@ -147,16 +166,16 @@
          memset(p->data + hdr.length, 0, 64);
          p->hdr = hdr;
          p->t_hdr = t;
-@@ -2507,6 +2615,8 @@
-         /* v0.5: the menu, redrawn often enough for the keys and the REC timer;
+@@ -2920,6 +3045,8 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
           * the bus is looked at every 250 ms as before */
          beat();
+         open_drawer_at_start();            /* tests: --padscroll holds for a few passes, as in the stream loop */
 +        pi_idle_tick(g_conn == CONN_USB);
 +        if (pi_idle.sleeping) tex = NULL; /* live suspension may have freed it */
          app_events(win, ren, tex);
          pad_poll(win, !g_ui_open && !g_ip_editing);   /* v0.7.20: the Controller page's preview works before a Switch is there */
          g_pad_redraw = 0;                  /* this loop redraws the menu every pass */
-@@ -2522,20 +2632,22 @@
+@@ -2935,13 +3062,15 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
                  snprintf(t, sizeof(t), "Switch Frame Tap - connected over the network (%s), waiting for the picture", g_net_peer);
                  SDL_SetWindowTitle(win, t);
                  g_menu_state = MENU_CONNECTED;
@@ -175,15 +194,16 @@
          libusb_device_handle *h = libusb_open_device_with_vid_pid(ctx, SFT_VID, SFT_PID);
          if (h) {
              libusb_set_auto_detach_kernel_driver(h, 1);
-             if (libusb_claim_interface(h, SFT_IFACE) == 0) {
+@@ -2949,7 +3078,7 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
                  SDL_SetWindowTitle(win, "Switch Frame Tap - connected, waiting for the picture");
                  g_menu_state = MENU_CONNECTED;
+                 if (dock_active()) dock_show(win);
 -                menu_draw(ren);
 +                if (!pi_idle.sleeping) menu_draw(ren);
                  g_usb = h;
                  return 1;
              }
-@@ -2565,8 +2677,8 @@
+@@ -2979,8 +3108,8 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
                  g_menu_state = MENU_WAITING;
              }
          }
@@ -194,7 +214,7 @@
      }
  }
  
-@@ -2795,6 +2907,60 @@
+@@ -3209,6 +3338,60 @@ static int decoder_main(void *arg)
      return 0;
  }
  
@@ -255,7 +275,7 @@
  static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int app,
                      int low_latency, int threads, FILE *rec, FILE *es)
  {
-@@ -2821,15 +2987,7 @@
+@@ -3235,32 +3418,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
          apply_always_on_top(win);
      }
      watchdog_start();
@@ -264,7 +284,24 @@
 -        SDL_AudioSpec want = {0}, have = {0};
 -        want.freq = 48000; want.format = AUDIO_S16LSB; want.channels = 2; want.samples = 512;
 -        g_adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
--        fprintf(stderr, "audio: %s\n", g_adev ? "48 kHz stereo" : SDL_GetError());
+-        const char *first = SDL_GetCurrentAudioDriver();
+-        fprintf(stderr, "audio: %s (%s)\n", g_adev ? "48 kHz stereo" : SDL_GetError(), first ? first : "no driver");
+-        /* v0.7.24 (#88): SDL takes the first driver that starts - ALSA on a
+-         * Linux Mint whose PulseAudio did not answer - and its device may not
+-         * open; try the others before going without sound. SDL_AUDIODRIVER,
+-         * when set, is the user's choice and stays. */
+-        if (!g_adev && !SDL_getenv("SDL_AUDIODRIVER")) {
+-            char tried[32] = "";
+-            snprintf(tried, sizeof(tried), "%s", first ? first : "");
+-            for (int i = 0; i < SDL_GetNumAudioDrivers() && !g_adev; i++) {
+-                const char *d = SDL_GetAudioDriver(i);
+-                if (!d || !strcmp(d, tried) || !strcmp(d, "disk") || !strcmp(d, "dummy")) continue;
+-                SDL_AudioQuit();
+-                if (SDL_AudioInit(d) != 0) continue;
+-                g_adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+-                fprintf(stderr, "audio: %s: %s\n", d, g_adev ? "48 kHz stereo" : SDL_GetError());
+-            }
+-        }
 -    } else {
 -        fprintf(stderr, "audio: %s\n", SDL_GetError());
 -    }
@@ -272,7 +309,7 @@
      vsync_apply(ren);   /* v0.7.11: V, remembered */
      SDL_RendererInfo ri;
      if (SDL_GetRendererInfo(ren, &ri) == 0) {
-@@ -2854,6 +3012,11 @@
+@@ -3285,6 +3443,11 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
      AVFrame *show = av_frame_alloc();
      uint32_t W = 0, H = 0;
      int tex_nv12 = 0;
@@ -284,7 +321,7 @@
      const Uint64 freq = SDL_GetPerformanceFrequency();
      const Uint64 t_start = SDL_GetPerformanceCounter();
      Uint64 t_prev_show = 0, t_win = t_start, t_menu = 0;
-@@ -2867,6 +3030,7 @@
+@@ -3298,6 +3461,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
  
      while (!g_quit) {
          beat();
@@ -292,7 +329,7 @@
          app_events(win, ren, tex);
          pad_poll(win, !g_ui_open && !g_ip_editing);   /* v0.7.20: the controller, when it changed */
          if (g_pad_redraw) {                    /* the Controller page's strip or a new binding */
-@@ -2901,7 +3065,7 @@
+@@ -3332,7 +3496,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
              continue;
          }
          SDL_LockMutex(g_fm);
@@ -301,7 +338,7 @@
          if (g_fn == 0) {
              SDL_UnlockMutex(g_fm);
          no_picture:
-@@ -2920,7 +3084,7 @@
+@@ -3351,7 +3515,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                      g_menu_state = t_prev_show ? MENU_PAUSED : MENU_CONNECTED;
                      if (t_prev_show) fprintf(stderr, "\nno new picture for 8 s - showing the menu\n");
                  }
@@ -310,7 +347,7 @@
              }
              goto stats;
          }
-@@ -3124,10 +3288,11 @@
+@@ -3582,10 +3746,11 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
          }
      }
  
@@ -323,7 +360,7 @@
      rec_join();                               /* v0.5: finish and close a recording */
      const double secs = (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq;
      fprintf(stderr, "\n%ld packets, %ld decoded, %ld shown, %ld skipped (latency cap), %ld not decoded, %ld lost, %.1f MB in %.0f s\n",
-@@ -3153,7 +3318,7 @@
+@@ -3611,7 +3776,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
      transport_close();
      if (ctx) libusb_exit(ctx);
      if (g_in) fclose(g_in);
@@ -332,7 +369,7 @@
  }
  #endif
  
-@@ -3397,6 +3562,7 @@
+@@ -3875,6 +4040,7 @@ int main(int argc, char **argv)
      /* Ctrl-C before the first frame still ends with the summary below */
      signal(SIGINT, on_sigint);
      signal(SIGTERM, on_sigint);
@@ -340,7 +377,7 @@
      if (check) return run_check(net_host);
  
      libusb_context *ctx = NULL;
---- a/tools/raw-recv/pi-idle-policy.h
+--- /dev/null
 +++ b/tools/raw-recv/pi-idle-policy.h
 @@ -0,0 +1,26 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */

@@ -83,8 +83,8 @@ class SourcePackageTests(unittest.TestCase):
         manifest = release_client.unpack(self.root / 'dist' / release_client.ASSET,
                                          payload, spec['version'])
         self.assertNotIn('package_revision', manifest)
-        self.assertEqual(manifest['version'], 'v0.7.23')
-        self.assertEqual(manifest['upstream_tag'], 'v0.7.23')
+        self.assertEqual(manifest['version'], spec['version'])
+        self.assertEqual(manifest['upstream_tag'], spec['version'])
         deployment = (payload / 'deploy.sh').read_text()
         self.assertIn('Environment=SFT_KMS_SCANOUT=1', deployment)
         self.assertIn('Environment=SFT_SCANOUT_PACING=0', deployment)

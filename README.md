@@ -73,8 +73,19 @@ sudo pi-switch-dock-update
 ```
 
 Updates come from stable releases of `vault-boy-13/pi-switch-dock`.
+When upgrading directly from v0.7.23, use the new release client once after
+v0.7.26 is published as stable. It verifies the expanded archive and installs
+the new updater.
+
+```sh
+dock_client_dir=$(mktemp -d)
+curl -fsSL https://raw.githubusercontent.com/vault-boy-13/pi-switch-dock/v0.7.26/release_client.py \
+  -o "$dock_client_dir/release_client.py" &&
+sudo python3 "$dock_client_dir/release_client.py" update v0.7.26
+```
+
 For explicit candidate testing, use
-`sudo pi-switch-dock-update --candidate v0.7.23` (add `--check` to preview).
+`sudo pi-switch-dock-update --candidate v0.7.26` (add `--check` to preview).
 Candidates must be published prereleases; ordinary updates ignore them.
 If the version is already installed, the command makes no changes.
 To force a rebuild of the selected release:
@@ -97,8 +108,9 @@ and its preferences; the startup screen and boot settings are preserved.
 For displays above 1080p, the receiver selects an advertised 1080p120 mode,
 otherwise 1080p60. The display handles scaling; capture quality is preserved.
 
-At 1080p, direct DRM scanout remains active across 30/60 fps content. Vblank
-pacing is disabled by default to preserve low input latency.
+At 1080p, direct DRM scanout remains active across 30/60 fps content. The
+dock automatically smooths wired playback using decoder-ready timestamps
+and limits each scheduling wait to one HDMI refresh.
 
 The Pi advertises **Lite Dock** as its HDMI-CEC OSD name. Some TVs still show
 their own source label (such as PC); that label is controlled by the TV.
@@ -231,8 +243,19 @@ sudo pi-switch-dock-update
 ```
 
 Обновления берутся из стабильных релизов `vault-boy-13/pi-switch-dock`.
+Для прямого перехода с v0.7.23 после публикации стабильной v0.7.26
+однократно запустите клиент из нового тега. Он проверит расширенный пакет
+и установит новый updater.
+
+```sh
+dock_client_dir=$(mktemp -d)
+curl -fsSL https://raw.githubusercontent.com/vault-boy-13/pi-switch-dock/v0.7.26/release_client.py \
+  -o "$dock_client_dir/release_client.py" &&
+sudo python3 "$dock_client_dir/release_client.py" update v0.7.26
+```
+
 Для явной проверки кандидата используйте
-`sudo pi-switch-dock-update --candidate v0.7.23` (`--check` для проверки наличия).
+`sudo pi-switch-dock-update --candidate v0.7.26` (`--check` для проверки наличия).
 Кандидат должен быть опубликован как prerelease; обычное обновление его пропускает.
 Если версия уже установлена, команда ничего не меняет.
 Для принудительной повторной сборки выбранного релиза:
@@ -255,8 +278,9 @@ sudo pi-switch-dock-rollback
 Для дисплеев выше 1080p приёмник выбирает заявленный дисплеем режим 1080p120,
 иначе 1080p60. Масштабирование выполняет дисплей; качество захвата не меняется.
 
-При 1080p прямой DRM scanout сохраняется при переходах между 30 и 60 fps.
-Синхронизация по vblank по умолчанию выключена, чтобы не увеличивать input lag.
+При 1080p прямой DRM scanout работает на 30 и 60 FPS. Док автоматически
+сглаживает USB-поток по времени готовности кадров и ограничивает ожидание
+одним обновлением HDMI.
 
 Pi сообщает имя **Lite Dock** через HDMI-CEC. Некоторые телевизоры всё равно
 показывают собственную метку входа, например PC; она настраивается на телевизоре.

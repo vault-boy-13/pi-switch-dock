@@ -1,6 +1,6 @@
 --- a/tools/raw-recv/Makefile
 +++ b/tools/raw-recv/Makefile
-@@ -67,3 +67,7 @@
+@@ -67,3 +67,7 @@ clean:
  	rm -f raw-view raw-recv clarity.o clarity_shader.h
  
  .PHONY: all test clean
@@ -195,7 +195,7 @@
 +
 --- a/tools/raw-recv/raw-view.c
 +++ b/tools/raw-recv/raw-view.c
-@@ -136,7 +136,7 @@
+@@ -147,7 +147,7 @@ static int g_dock_shown = 1;        /* dock mode: the window is on screen */
  static int g_paced = 0;             /* --paced: a recording fed through the live pipeline at 60 fps, looped (tests) */
  static double g_run_secs = 0;       /* --seconds: stop the live pipeline after this long (tests) */
  static const char *g_shot = NULL;    /* --shot: save the last frame drawn (overlay included) as BMP (tests) */
@@ -204,19 +204,12 @@
  static int g_open_settings = 0;      /* --settings / --padmenu: the drawer open at start, on page 1 / 2 (tests) */
  static const char *g_mp4 = NULL;     /* --mp4 FILE: record into FILE from the start (tests) */
  static const char *g_rec_dir = NULL; /* --rec-dir DIR: where R saves (default Videos/Switch Frame Tap) */
-@@ -1516,15 +1516,20 @@
+@@ -1688,15 +1688,20 @@ static int h264_open(h264_t *d, int low_latency, int threads, int hw)
      return rc;
  }
  
 -/* one access unit in, at most one frame out (1 = frame in d->frm) */
 -static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
--{
--    d->pkt->data = buf;
--    d->pkt->size = len;
--    d->pkt->pts = pts;   /* the console's frame number, to pair output with arrival */
--    int rc = avcodec_send_packet(d->c, d->pkt);
--    if (rc < 0 && rc != AVERROR(EAGAIN)) return rc;
--    rc = avcodec_receive_frame(d->c, d->frm);
 +/* Receive a completed picture independently of feeding compressed data.
 + * V4L2 is asynchronous: EAGAIN means poll again, not wait for another packet. */
 +#include "pi-display-rate.h"
@@ -229,12 +222,18 @@
 +    return pi_scan_enabled() && width>1280 && height>720;
 +}
 +static int h264_receive(h264_t *d)
-+{
+ {
+-    d->pkt->data = buf;
+-    d->pkt->size = len;
+-    d->pkt->pts = pts;   /* the console's frame number, to pair output with arrival */
+-    int rc = avcodec_send_packet(d->c, d->pkt);
+-    if (rc < 0 && rc != AVERROR(EAGAIN)) return rc;
+-    rc = avcodec_receive_frame(d->c, d->frm);
 +    int rc = avcodec_receive_frame(d->c, d->frm);
      if (rc == AVERROR(EAGAIN)) return 0;
      if (rc < 0) return rc;
  #ifdef SFT_ZEROCOPY
-@@ -1533,7 +1538,8 @@
+@@ -1705,7 +1710,8 @@ static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
          return 1;
      }
  #endif
@@ -244,7 +243,7 @@
          av_frame_unref(d->swfrm);
          rc = av_hwframe_transfer_data(d->swfrm, d->frm, 0);
          if (rc < 0) return rc;
-@@ -1541,11 +1547,24 @@
+@@ -1713,13 +1719,26 @@ static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
          av_frame_unref(d->frm);
          av_frame_move_ref(d->frm, d->swfrm);
      }
@@ -255,8 +254,8 @@
          return AVERROR(ENOSYS);                /* a format the display cannot draw */
      }
      return 1;
-+}
-+
+ }
+ 
 +
 +/* Software decoders retain their original one-access-unit call pattern. */
 +static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
@@ -267,10 +266,12 @@
 +    int rc = avcodec_send_packet(d->c, d->pkt);
 +    if (rc < 0 && rc != AVERROR(EAGAIN)) return rc;
 +    return h264_receive(d);
- }
- 
++}
++
  static void h264_close(h264_t *d)
-@@ -2491,16 +2510,63 @@
+ {
+     av_frame_free(&d->frm);
+@@ -3012,16 +3031,63 @@ static char g_dec_name[48] = "";                /* v0.7.11: "GPU (d3d11va)" and
  
  typedef struct { h264_t *dec; FILE *rec; FILE *es; } dec_args_t;
  
@@ -335,7 +336,7 @@
          s_packets++;
          s_bytes += hdr.length;
          if (a->rec) { fwrite(&hdr, 1, sizeof(hdr), a->rec); fwrite(payload, 1, hdr.length, a->rec); }
-@@ -2507,6 +2573,13 @@
+@@ -3029,6 +3095,13 @@ static int decoder_main(void *arg)
          if (have_kind && hdr.kind > last_kind + 1) s_lost += hdr.kind - last_kind - 1;
          if (have_kind && hdr.kind < last_kind) { s_sessions++; fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions); }
          last_kind = hdr.kind; have_kind = 1;
@@ -349,11 +350,10 @@
          if (a->es) fwrite(payload, 1, hdr.length, a->es);
          rec_video(&hdr, payload, t_hdr);
          if (hdr.flags & SFT_FLAG_KEY) s_keyframes++;
-@@ -2524,6 +2597,39 @@
-                 g_dec_mode = g_dec_name;
+@@ -3047,6 +3120,39 @@ static int decoder_main(void *arg)
                  g_dec_low = 1; g_dec_fallback = 0;
              }
-+        }
+         }
 +        if (is_v4l2_decoder(a->dec)) {
 +            const Uint64 d0 = SDL_GetPerformanceCounter();
 +            /* Drain before feeding too: avcodec_send_packet(EAGAIN) does not
@@ -386,10 +386,11 @@
 +                }
 +            } else v4l2_errors = 0;
 +            continue;
-         }
++        }
          const Uint64 d0 = SDL_GetPerformanceCounter();
          const int got = h264_decode(a->dec, payload, (int)hdr.length, (int64_t)hdr.kind);
-@@ -2567,17 +2673,7 @@
+         const double dm = (double)(SDL_GetPerformanceCounter() - d0) * 1000.0 / (double)freq;
+@@ -3089,17 +3195,7 @@ static int decoder_main(void *arg)
          }
          if (got < 0) { s_undecoded++; continue; }
          if (got == 0) continue;
@@ -408,7 +409,7 @@
      }
      free(payload);
      return 0;
-@@ -2662,6 +2758,8 @@
+@@ -3201,6 +3297,8 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
              if (g_menu) menu_draw(ren); else viewer_repaint();
          }
          if (g_ren_swap) {                      /* v0.7.11: the upscaler wants the other renderer */
@@ -417,7 +418,7 @@
              ren_swap(&win, &ren, &tex);
              W = H = 0;
              if (g_quit) break;
-@@ -2671,6 +2769,9 @@
+@@ -3209,6 +3307,9 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
          if (g_run_secs > 0 && (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq >= g_run_secs) break;
          if (g_lost) {
              /* the Switch left the bus (rebooted, cable out) */
@@ -427,7 +428,7 @@
              const int never_streamed = (g_conn == CONN_NET && !g_net_got_stream);
              reader_stop();
              transport_close();
-@@ -2702,11 +2800,12 @@
+@@ -3242,11 +3343,13 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                      g_menu_state = t_prev_show ? MENU_PAUSED : MENU_CONNECTED;
                      if (t_prev_show) fprintf(stderr, "\nno new picture for 8 s - showing the menu\n");
                  }
@@ -436,13 +437,14 @@
              }
              goto stats;
          }
--        while (g_fn > 2) {                     /* the latency cap: at most two frames behind */
-+        const int display_limit=pi_native_display(g_fq[g_fh]->width,g_fq[g_fh]->height)?1:2;
-+        while (g_fn > display_limit) {          /* Only high-rate 1080p selects the latest completed frame. */
+-        while (g_fn > (g_pacing ? FQ - 2 : 2)) {   /* the latency cap: at most two frames behind (four while pacing) */
++        const int display_limit = g_pacing ? FQ - 2 :
++            (pi_native_display(g_fq[g_fh]->width, g_fq[g_fh]->height) ? 1 : 2);
++        while (g_fn > display_limit) {
              av_frame_unref(g_fq[g_fh]);
              g_fh = (g_fh + 1) % FQ;
              g_fn--;
-@@ -2733,6 +2832,27 @@
+@@ -3299,6 +3402,27 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                  if (tex) SDL_RenderSetLogicalSize(ren, (int)W, (int)H);
                  SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
              }
@@ -470,7 +472,7 @@
              int zc_drawn = 0;
  #ifdef SFT_ZEROCOPY
              if (show->format == AV_PIX_FMT_VAAPI) {   /* zerocopy.h */
-@@ -2807,6 +2927,7 @@
+@@ -3373,6 +3497,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                  g_shot = NULL;
              }
              SDL_RenderPresent(ren);            /* waits for the display's refresh (vsync) */
@@ -478,7 +480,7 @@
              const Uint64 now = SDL_GetPerformanceCounter();
              w_draw += (double)(now - r0) * 1000.0 / (double)freq;
              shown++; w_shown++;
-@@ -2881,6 +3002,7 @@
+@@ -3447,6 +3572,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
          }
      }
  
@@ -486,7 +488,7 @@
      reader_stop();
      g_dec_stop = 1;
      SDL_WaitThread(dth, NULL);
-@@ -3129,6 +3251,7 @@
+@@ -3736,6 +3862,7 @@ int main(int argc, char **argv)
  #endif
      /* Ctrl-C before the first frame still ends with the summary below */
      signal(SIGINT, on_sigint);
@@ -496,31 +498,29 @@
      libusb_context *ctx = NULL;
 --- a/tools/raw-recv/ui.h
 +++ b/tools/raw-recv/ui.h
-@@ -992,17 +992,23 @@
-     if (g_ui_cursor_hidden) { SDL_ShowCursor(SDL_ENABLE); g_ui_cursor_hidden = 0; }
+@@ -1265,16 +1265,20 @@ static void ui_dock(SDL_Renderer *ren)
+     SDL_RenderSetScale(ren, sx, sy);
  }
  
--/* Hover chrome (Settings + borderless window buttons) and the drawer, over the picture */
--static void ui_overlay(SDL_Renderer *ren, int W, int H)
--{
--    g_ui_nhits = 0;
--    if (H <= 0) return;
-+/* Share upstream cursor visibility with the Pi direct-display path. */
++/* Direct scanout shares the redesigned overlay's cursor policy. */
 +static void ui_cursor_update(void)
 +{
-     {
-         SDL_Window *w = g_paint_win;
-         const int fs = w && (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN);
-         const int hide = fs && !g_ui_open && g_ui_ptr_inside && ui_pointer_idle();
-         if (hide != g_ui_cursor_hidden) { SDL_ShowCursor(hide ? SDL_DISABLE : SDL_ENABLE); g_ui_cursor_hidden = hide; }
-     }
++    SDL_Window *w = g_paint_win;
++    const int fs = w && (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN);
++    const int hide = fs && !g_ui_open && g_ui_ptr_inside && ui_pointer_idle();
++    if (hide != g_ui_cursor_hidden) { SDL_ShowCursor(hide ? SDL_DISABLE : SDL_ENABLE); g_ui_cursor_hidden = hide; }
 +}
 +
-+/* Hover chrome (Settings + borderless window buttons) and the drawer, over the picture */
-+static void ui_overlay(SDL_Renderer *ren, int W, int H)
-+{
-+    g_ui_nhits = 0;
-+    if (H <= 0) return;
+ static void ui_overlay(SDL_Renderer *ren, int W, int H)
+ {
+     g_ui_nhits = 0;
+     if (H <= 0) return;
+-    {
+-        SDL_Window *w = g_paint_win;
+-        const int fs = w && (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN);
+-        const int hide = fs && !g_ui_open && g_ui_ptr_inside && ui_pointer_idle();
+-        if (hide != g_ui_cursor_hidden) { SDL_ShowCursor(hide ? SDL_DISABLE : SDL_ENABLE); g_ui_cursor_hidden = hide; }
+-    }
 +    ui_cursor_update();
      if (g_ui_open) {
          if (text_init(ren) != 0) return;

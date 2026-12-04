@@ -39,7 +39,7 @@ int main(void) {
     @unittest.skipUnless(shutil.which("cc"), "C compiler required")
     def test_protected_modes_and_transitions(self):
         patch = (Path(__file__).resolve().parents[1] / "patches/low-latency-display.patch").read_text()
-        section = patch.split("+++ b/tools/raw-recv/pi-display-rate.h\n", 1)[1].split("\n--- ", 1)[0]
+        section = patch.split("+++ b/tools/raw-recv/pi-display-rate.h\n", 1)[1].split("\n--- ", 1)[0] + "\n"
         header = "".join(line[1:] for line in section.splitlines(keepends=True)
                          if line.startswith("+") and not line.startswith("+++"))
         with tempfile.TemporaryDirectory(prefix="dock-display-") as tmp:
@@ -89,6 +89,25 @@ int main(void) {
             mode=pi_display_rate_sample(&s,i,1920,1080,i*1000000ULL/fps,1000000);
         assert(mode && !s.pace60);
     }
+
+    /* A delayed display loop must not inflate the decoder-ready estimate.
+     * The same policy runs through a mixed 30/60 sequence. */
+    pi_playout_timing immediate = {0}, delayed = {0};
+    double present = 1.0;
+    for (unsigned i = 0; i < 160; i++) {
+        present += (i < 40 || i >= 120) ? 1.0 / 30 : 1.0 / 60;
+        const double ready = present + (i % 8 == 0 ? 0.039 : 0.021);
+        const double refresh = i < 80 ? 1.0 / 60 : 1.0 / 120;
+        const double wait = pi_playout_wait(&immediate, present, ready, ready, refresh);
+        assert(wait >= 0.0 && wait <= refresh);
+        assert(pi_playout_wait(&delayed, present, ready, ready + 0.5, refresh) == 0.0);
+    }
+    assert(immediate.count == PI_PLAYOUT_SAMPLES);
+    assert(immediate.next == delayed.next);
+    for (unsigned i = 0; i < immediate.count; i++)
+        assert(immediate.delays[i] == delayed.delays[i]);
+    assert(pi_playout_wait(&immediate, present, present + 0.8, present + 0.8, 1.0 / 60) == 0.0);
+    assert(immediate.next == delayed.next);
     return 0;
 }
 ''')

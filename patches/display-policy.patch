@@ -60,7 +60,7 @@
 +#endif
 --- a/tools/raw-recv/raw-view.c
 +++ b/tools/raw-recv/raw-view.c
-@@ -136,6 +136,7 @@
+@@ -147,6 +147,7 @@ static int g_dock_shown = 1;        /* dock mode: the window is on screen */
  static int g_paced = 0;             /* --paced: a recording fed through the live pipeline at 60 fps, looped (tests) */
  static double g_run_secs = 0;       /* --seconds: stop the live pipeline after this long (tests) */
  static const char *g_shot = NULL;    /* --shot: save the last frame drawn (overlay included) as BMP (tests) */
@@ -68,7 +68,7 @@
  static int g_start_fullscreen = 0; /* pi-switch-dock: fullscreen, async V4L2 and DRM display; modified 2026-11-03, GPL-2.0-only */
  static int g_open_settings = 0;      /* --settings / --padmenu: the drawer open at start, on page 1 / 2 (tests) */
  static const char *g_mp4 = NULL;     /* --mp4 FILE: record into FILE from the start (tests) */
-@@ -1685,12 +1686,12 @@
+@@ -1868,12 +1869,12 @@ static void act_fullscreen(SDL_Window *win)
              g_pre_fs_valid = 0;
          }
          window_geom_capture(win);
@@ -83,8 +83,8 @@
              const double a = (double)dm.w / dm.h;
              fprintf(stderr, "\nfullscreen: the screen is %dx%d at %d Hz\n", dm.w, dm.h, dm.refresh_rate);
              if (a > 16.0 / 9.0 * 1.03 || a < 16.0 / 9.0 * 0.97) {
-@@ -3313,13 +3314,13 @@
-             window_geom_apply(win);          /* second pass after first layout */
+@@ -3936,13 +3937,13 @@ int main(int argc, char **argv)
+ #endif
          }
          if (g_start_fullscreen) {
 -            if (SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP) != 0 ||
