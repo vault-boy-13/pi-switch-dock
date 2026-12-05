@@ -7,6 +7,8 @@
 A USB dock for Nintendo Switch Lite built around a Raspberry Pi 4. Switch Frame
 Tap sends video and audio over USB; the Pi outputs them to an HDMI display.
 
+Instructions regarding the hardware (Power Delivery charging + data) and the enclosure can be found in the "Accessories" section on [4pda](https://4pda.to/forum/index.php?showtopic=875829&view=findpost&p=146136758).
+
 ### Requirements
 
 - Raspberry Pi 4 running Raspberry Pi OS Lite Trixie, 64-bit.
@@ -176,6 +178,8 @@ The project's GPL license does not grant rights to Nintendo materials.
 
 USB-док для Nintendo Switch Lite на базе Raspberry Pi 4. Switch Frame Tap
 передаёт видео и звук по USB, а Pi выводит их на HDMI-дисплей.
+
+Инструкция по аппаратной части (Power delivery зарядка + data) и корпусу расположена в разделе "Аксессуары" на [4pda](https://4pda.to/forum/index.php?showtopic=875829&view=findpost&p=146136758).
 
 ### Требования
 
